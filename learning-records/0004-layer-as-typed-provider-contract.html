@@ -1,0 +1,16 @@
+# Lesson 4 built: Layer as a typed provider contract
+
+Lesson 4 is the conceptual capstone: *why* `Layer<ROut, E, RIn>` exists. Thesis
+the teacher supplied and we sharpened: a traditional provider (`DatabaseProvider`,
+`@Injectable`) carries its deps only as runtime metadata and there is no value
+"provides Y, needs X" the compiler can compose — so the graph is never provably
+closed (Flaw B from Lesson 2, seen from the provider side). A `Layer` is that
+value-with-a-type. Key framing added: `Layer<ROut, E, RIn>` ≈ a typed function
+`RIn => ROut` (may fail `E`), so `Layer.provide` is verified composition — which
+is *why* the API is shaped this way and why "build independently → mergeAll →
+provide at edge" is sound and checked.
+
+**Implication for Lesson 5**: because a `Layer` is a swappable typed provider,
+mocking per test (provide a different `Layer` for the same `Context.Key`) follows
+naturally. Lesson 5 = swapping implementations in tests with layers. Keep Lesson 4
+conceptual (no new hands-on migration); save hands-on for Lesson 5.

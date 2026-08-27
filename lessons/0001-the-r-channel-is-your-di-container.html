@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Lesson 1 · The R channel is your DI container — Effect DI Course</title>
+<link rel="stylesheet" href="../assets/styles.css" />
+</head>
+<body>
+<div class="wrap">
+
+  <div class="nav-top">
+    <span>Effect DI Course</span>
+    <span><a href="../GLOSSARY.md">Glossary</a> · <a href="../RESOURCES.md">Resources</a></span>
+  </div>
+
+  <h1>The R channel is your DI container</h1>
+  <p class="lede">You already understand the <code>E</code> (error) channel. The <code>R</code> channel is its twin for dependencies — and it's checked at compile time, not in production.</p>
+
+  <h2>Start where you are</h2>
+  <p>An Effect is described by three channels. You know the second one:</p>
+  <pre><code>Effect&lt;Success, Error, Requirements&gt;
+        A         E        R</code></pre>
+  <p><code>E</code> is the set of expected failures — you've used it. <strong><code>R</code> is the set of services this effect needs supplied before it can run.</strong> When <code>R</code> is <code>never</code>, the effect has no unmet dependencies and is ready to execute. That's the whole idea; everything else is detail.</p>
+
+  <h2>The pain you already know</h2>
+  <p>In LoopBack, dependencies are resolved by <em>string key at runtime</em>. Nothing in <code>tsc</code> checks that the key exists or is spelled right:</p>
+  <div class="compare">
+    <div class="col loopback">
+      <h3>LoopBack 4 — runtime DI</h3>
+      <pre><code><span class="kw">import</span> { inject } from <span class="comment">"@loopback/core"</span>
+
+<span class="kw">export class</span> UserController {
+  <span class="kw">constructor</span>(
+    <span class="comment">// string key, resolved at runtime</span>
+    @inject(<span class="comment">"services.UserService"</span>)
+    <span class="kw">private</span> svc: UserService,
+  ) {}
+
+  getUser(id: string) {
+    <span class="kw">return</span> this.svc.findById(id)
+    <span class="comment">// 💥 missing/misnamed binding:</span>
+    <span class="comment">//    TypeError at RUNTIME (prod)</span>
+  }
+}</code></pre>
+    </div>
+    <div class="col effect">
+      <h3>Effect v4 — compile-time DI</h3>
+      <pre><code><span class="kw">import</span> { Context, Effect } from <span class="comment">"effect"</span>
+
+<span class="kw">class</span> UserService <span class="kw">extends</span> Context.Service&lt;
+  UserService, { findById: (id: string) =&gt;
+    Effect.Effect&lt;User&gt; }
+&gt;()(<span class="comment">"UserService"</span>) {}
+
+<span class="kw">const</span> getUser = Effect.gen(<span class="kw">function</span>* () {
+  <span class="kw">const</span> svc = <span class="kw">yield</span>* Effect.service(UserService)
+  <span class="kw">return yield</span>* svc.findById(<span class="comment">"42"</span>)
+})
+<span class="comment">// ^? Effect&lt;User, never, UserService&gt;</span>
+<span class="comment">//    R = UserService: REQUIRED to run.</span></code></pre>
+    </div>
+  </div>
+  <p>In the LoopBack column, <code>"services.UserService"</code> is checked by nothing until the code path actually executes — often in production. In the Effect column, the requirement is part of the <em>type</em>.</p>
+
+  <h2>Why this kills your prod bugs</h2>
+  <div class="callout insight">
+    <p><strong>In LoopBack</strong>, the container resolves string keys at runtime — a missing or misnamed binding is invisible to the compiler and surfaces only when that path runs in production.</p>
+    <p><strong>In Effect</strong>, the requirement set lives in the type. <code>Effect.runSync</code> / <code>Effect.runPromise</code> demand <code>R</code> be <code>never</code>. So an unmet dependency is a <em>compile error caught in CI</em>, before anything ships.</p>
+    <p><strong>The compiler is your DI validator.</strong> The bug your team hits in prod on LoopBack cannot even be expressed in a runnable Effect.</p>
+  </div>
+  <p>Concretely, running an effect whose <code>R</code> isn't satisfied fails at compile time:</p>
+  <pre><code>Effect.runSync(getUser)
+<span class="comment">//      ^^^^ Argument of type 'Effect&lt;User, never, UserService&gt;'</span>
+<span class="comment">//           is not assignable to 'Effect&lt;User, never, never&gt;'.</span>
+<span class="comment">//      → you cannot ship an unmet dependency.</span></code></pre>
+
+  <div class="note">
+    <strong>v3 → v4 name mapping.</strong> Older Effect material uses <code>Context.Tag</code> (now <code>Context.Service</code>) and may show <code>Effect.Service</code> as a class helper (now the <code>Context.Service</code> class form). The <em>idea</em> is identical — only the names changed. We teach v4.
+  </div>
+
+  <h2>Check your understanding</h2>
+  <div class="quiz">
+    <div class="q" data-answer="1">
+      <p class="q-prompt">In LoopBack-style DI, when is a missing or misconfigured binding first detected?</p>
+      <ul class="q-opts">
+        <li class="q-opt" data-i="0">While compiling</li>
+        <li class="q-opt" data-i="1">While running</li>
+        <li class="q-opt" data-i="2">Never caught</li>
+      </ul>
+      <div class="q-feedback">LoopBack resolves <code>@inject</code> string keys at runtime, so a missing or misnamed binding passes <code>tsc</code> and throws only when that code path executes — usually in production.</div>
+    </div>
+
+    <div class="q" data-answer="0">
+      <p class="q-prompt">In Effect, which channel of <code>Effect&lt;A, E, R&gt;</code> tracks required services?</p>
+      <ul class="q-opts">
+        <li class="q-opt" data-i="0">The R channel</li>
+        <li class="q-opt" data-i="1">The E channel</li>
+        <li class="q-opt" data-i="2">The A channel</li>
+      </ul>
+      <div class="q-feedback"><code>R</code> is the Requirements channel — the set of services that must be provided. <code>E</code> is errors (you already know it); <code>A</code> is the success value.</div>
+    </div>
+
+    <div class="q" data-answer="0">
+      <p class="q-prompt">An effect typed <code>Effect&lt;string, never, Database&gt;</code> can be run by <code>Effect.runSync</code> only after it is…</p>
+      <ul class="q-opts">
+        <li class="q-opt" data-i="0">given a Database</li>
+        <li class="q-opt" data-i="1">given an error</li>
+        <li class="q-opt" data-i="2">given a value</li>
+      </ul>
+      <div class="q-feedback"><code>Database</code> sits in <code>R</code>; <code>runSync</code> requires <code>R</code> to be <code>never</code>, so you must <code>Effect.provide</code> a <code>Database</code> implementation first. The string is the <em>result</em>, not the prerequisite.</div>
+    </div>
+  </div>
+
+  <h2>Primary source</h2>
+  <p>Read the canonical explanation next: <a href="https://effect.website/docs/getting-started/the-effect-type/" target="_blank" rel="noopener">The Effect Type</a> and <a href="https://effect.website/docs/requirements-management/services/" target="_blank" rel="noopener">Managing Services</a> in the Effect docs. Both confirm the <code>R</code>-channel-as-DI framing used here.</p>
+
+  <h2>Stuck?</h2>
+  <p>This is a conversation, not a handout. <strong>Ask your teacher (this agent)</strong> to re-explain any part, extend the LoopBack↔Effect example, or drill the concept with you. There are no bad questions — the goal is that <code>R</code> becomes automatic.</p>
+
+  <div class="foot">
+    <span>Lesson 1 of N · Effect DI Course</span>
+    <span>Next: <em>Wiring services with <code>Layer&lt;ROut, E, RIn&gt;</code></em> →</span>
+  </div>
+
+</div>
+<script src="../assets/quiz.js"></script>
+</body>
+</html>

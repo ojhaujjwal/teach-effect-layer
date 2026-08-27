@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Lesson 3 · The compile-checked dependency graph — Effect DI Course</title>
+<link rel="stylesheet" href="../assets/styles.css" />
+</head>
+<body>
+<div class="wrap">
+
+  <div class="nav-top">
+    <span>Effect DI Course</span>
+    <span><a href="../GLOSSARY.md">Glossary</a> · <a href="../RESOURCES.md">Resources</a></span>
+  </div>
+
+  <h1>The compile-checked dependency graph</h1>
+  <p class="lede">Lessons 1–2 gave you typed keys and the <code>R</code> channel. Now: how you assemble a whole service graph — the LoopBack <code>@inject</code> chain — as a value the compiler verifies before anything runs.</p>
+
+  <p>Recall the shape: <code>Layer&lt;ROut, E, RIn&gt;</code>. <code>ROut</code> is what the layer <em>provides</em>, <code>RIn</code> is what it <em>requires</em>. Those two parameters are the graph's edges, written in the type system.</p>
+
+  <h2>The pain you know: the graph is wired at runtime</h2>
+  <pre><code><span class="kw">export class</span> UserController {
+  <span class="kw">constructor</span>(
+    @inject(<span class="comment">"services.UserService"</span>) <span class="kw">private</span> users: UserService,
+  ) {}
+}
+<span class="comment">// UserService @inject("repositories.UserRepository") …</span>
+<span class="comment">// UserRepository @inject("datasources.db") …</span>
+<span class="comment">// A missing link anywhere in the chain → runtime DI error, in PROD.</span></code></pre>
+  <p>In LoopBack the graph is resolved at bootstrap. Skip one binding and the failure shows up only when that path executes — in production.</p>
+
+  <h2>The Effect way: every node is a <code>Layer</code></h2>
+  <p>A three-tier graph that mirrors the LoopBack chain above — config → database → user service:</p>
+  <pre><code><span class="kw">type</span> User = { id: string; name: string }
+
+<span class="kw">class</span> Config <span class="kw">extends</span> Context.Service&lt;Config, {
+  <span class="kw">readonly</span> port: number; <span class="kw">readonly</span> dbUrl: string
+}&gt;()(<span class="comment">"Config"</span>) {}
+
+<span class="kw">class</span> Database <span class="kw">extends</span> Context.Service&lt;Database, {
+  <span class="kw">readonly</span> query: (sql: string) =&gt; Effect.Effect&lt;ReadonlyArray&lt;string&gt;&gt;
+}&gt;()(<span class="comment">"Database"</span>) {}
+
+<span class="kw">class</span> UserService <span class="kw">extends</span> Context.Service&lt;UserService, {
+  <span class="kw">readonly</span> findById: (id: string) =&gt; Effect.Effect&lt;User&gt;
+}&gt;()(<span class="comment">"UserService"</span>) {}
+
+<span class="comment">// Leaf: no requirements</span>
+<span class="kw">const</span> ConfigLayer = Layer.succeed(Config, { port: 8080, dbUrl: <span class="comment">"postgres://localhost"</span> })
+<span class="comment">//    ^? Layer&lt;Config&gt;</span>
+
+<span class="comment">// Each service layer declares what it REQUIRES (its RIn):</span>
+<span class="kw">const</span> DatabaseLayer = Layer.effect(Database, Effect.gen(<span class="kw">function</span>* () {
+  <span class="kw">const</span> config = <span class="kw">yield</span>* Config
+  <span class="kw">return</span> { query: (sql) =&gt; Effect.succeed([`${config.dbUrl} :: ${sql}`]) }
+}))
+<span class="comment">//    ^? Layer&lt;Database, never, Config&gt;</span>
+
+<span class="comment">// Depends on Database</span>
+<span class="kw">const</span> UserServiceLayer = Layer.effect(UserService, Effect.gen(<span class="kw">function</span>* () {
+  <span class="kw">const</span> db = <span class="kw">yield</span>* Database
+  <span class="kw">return</span> { findById: (id) =&gt; Effect.gen(<span class="kw">function</span>* () {
+    <span class="kw">const</span> rows = <span class="kw">yield</span>* db.query(<span class="comment">`SELECT * FROM users WHERE id = ${id}`</span>)
+    <span class="kw">return</span> { id, name: rows[0] ?? <span class="comment">"unknown"</span> }
+  }) }
+}))
+<span class="comment">//    ^? Layer&lt;UserService, never, Database&gt;</span></code></pre>
+
+  <h2>Compose the graph: <code>provide</code> vs <code>merge</code></h2>
+  <p>Close the graph with the <strong>data-first</strong> API — no <code>.pipe</code>. The layer with the requirement goes first; its dependency is the <strong>second</strong> argument:</p>
+  <pre><code><span class="comment">// Layer.provide(dependent, dependency): Config becomes private</span>
+<span class="kw">const</span> DatabaseLayerNoDeps = Layer.provide(DatabaseLayer, ConfigLayer)
+<span class="comment">//    ^? Layer&lt;Database, never, never&gt;</span>
+
+<span class="comment">// Layer.provideMerge(dependent, dependency): keeps Database available</span>
+<span class="kw">const</span> UserServiceLayerNoDeps = Layer.provideMerge(UserServiceLayer, DatabaseLayerNoDeps)
+<span class="comment">//    ^? Layer&lt;UserService | Database, never, never&gt;</span>
+
+<span class="comment">// Collect every (closed) service into one app layer</span>
+<span class="kw">const</span> AppLayer = Layer.mergeAll(ConfigLayer, DatabaseLayerNoDeps, UserServiceLayerNoDeps)
+<span class="comment">//    ^? Layer&lt;Config | Database | UserService, never, never&gt;</span></code></pre>
+  <div class="note">
+    <code>Layer.provide</code> hides the dependency (output = the inner service only); <code>Layer.provideMerge</code> keeps it reachable by callers. <code>Database</code> appears in both <code>DatabaseLayerNoDeps</code> and <code>UserServiceLayerNoDeps</code> (via <code>provideMerge</code>) — the union type dedupes it. The dependency argument order is easy to flip, so read it as "provide <em>this</em> layer, <em>with</em> that dependency."
+  </div>
+
+  <h2>Provide to the program — the boundary enforces completeness</h2>
+  <pre><code><span class="kw">const</span> program = Effect.gen(<span class="kw">function</span>* () {
+  <span class="kw">const</span> users = <span class="kw">yield</span>* UserService
+  <span class="kw">return yield</span>* users.findById(<span class="comment">"42"</span>)
+})
+<span class="comment">//    ^? Effect&lt;User, never, UserService&gt;</span>
+
+<span class="kw">const</span> runnable = Effect.provide(program, AppLayer)
+<span class="comment">//    ^? Effect&lt;User, never, never&gt;   ← R is never: ready to run</span>
+Effect.runSync(runnable) <span class="comment">// ✅ compiles</span></code></pre>
+
+  <h2>The bug you can't ship</h2>
+  <p>This is the LoopBack "missing link in the graph" failure — expressed as a <em>compile error</em>:</p>
+  <pre><code><span class="comment">// Forgot to wire Database (use the raw, unprovided layer):</span>
+<span class="kw">const</span> runnable = Effect.provide(program, UserServiceLayer)
+<span class="comment">//    ^? Effect&lt;User, never, Database&gt;   ← R is NOT satisfied</span>
+Effect.runSync(runnable)
+<span class="comment">//      ^^^^ Database requirement unmet → compile error, before any run</span></code></pre>
+
+  <div class="callout insight">
+    <p><strong>The dependency graph is now a value with a type.</strong> <code>ROut</code> and <code>RIn</code> are the graph's edges, written in the type system. The compiler verifies the <em>entire</em> graph is closed before <code>runSync</code> — so a missing or mis-wired dependency cannot ship. That is the exact prod failure LoopBack hands you at runtime, moved left to <code>tsc</code>.</p>
+  </div>
+
+  <h2>Check your understanding</h2>
+  <div class="quiz">
+    <div class="q" data-answer="0">
+      <p class="q-prompt">A layer typed <code>Layer&lt;Database, never, Config&gt;</code> REQUIRES…</p>
+      <ul class="q-opts">
+        <li class="q-opt" data-i="0">Only the Config service</li>
+        <li class="q-opt" data-i="1">Only the Database service</li>
+        <li class="q-opt" data-i="2">Both Config and Database</li>
+      </ul>
+      <div class="q-feedback">In <code>Layer&lt;ROut, E, RIn&gt;</code>, <code>ROut</code> is provided and <code>RIn</code> is required. So <code>Layer&lt;Database, never, Config&gt;</code> provides <code>Database</code> and requires <code>Config</code>.</div>
+    </div>
+
+    <div class="q" data-answer="0">
+      <p class="q-prompt">After <code>Layer.provide(DatabaseLayer, ConfigLayer)</code>, what does the result require?</p>
+      <ul class="q-opts">
+        <li class="q-opt" data-i="0">Nothing more</li>
+        <li class="q-opt" data-i="1">Still Config</li>
+        <li class="q-opt" data-i="2">Now Database</li>
+      </ul>
+      <div class="q-feedback"><code>Layer.provide</code> satisfies the dependency and keeps it private, so the result is <code>Layer&lt;Database, never, never&gt;</code> — its <code>Config</code> requirement is gone.</div>
+    </div>
+
+    <div class="q" data-answer="0">
+      <p class="q-prompt">If you <code>Effect.provide(program, UserServiceLayer)</code> but forgot to wire its Database dependency, what happens at <code>runSync</code>?</p>
+      <ul class="q-opts">
+        <li class="q-opt" data-i="0">Compile error first</li>
+        <li class="q-opt" data-i="1">Runtime crash first</li>
+        <li class="q-opt" data-i="2">It runs just fine</li>
+      </ul>
+      <div class="q-feedback">The program's <code>R</code> stays <code>Database</code>, so <code>runSync</code> (which requires <code>R = never</code>) is a compile error. In LoopBack the same mistake is a runtime bootstrap crash in prod.</div>
+    </div>
+  </div>
+
+  <h2>Primary source</h2>
+  <p>Work through the canonical walkthrough: <a href="https://effect.website/docs/requirements-management/layers/" target="_blank" rel="noopener">Managing Layers</a> in the Effect docs. It covers <code>Layer.succeed</code>, <code>Layer.effect</code>, <code>provide</code> vs <code>merge</code>, and the <code>RIn</code>/<code>ROut</code> type arithmetic used above.</p>
+
+  <h2>Stuck?</h2>
+  <p>This is a conversation, not a handout. <strong>Ask your teacher (this agent)</strong> to re-explain <code>provide</code> vs <code>merge</code>, extend the three-tier graph, or drill the quiz with you.</p>
+
+  <div class="foot">
+    <span>Lesson 3 of N · <a href="0002-why-a-mutable-container-cant-be-type-safe.html">← Lesson 2</a> · <a href="0001-the-r-channel-is-your-di-container.html">Lesson 1</a></span>
+    <span>Next: <a href="0004-why-layer-is-shaped-this-way.html"><em>Why Layer is shaped this way</em> →</a></span>
+  </div>
+
+</div>
+<script src="../assets/quiz.js"></script>
+</body>
+</html>

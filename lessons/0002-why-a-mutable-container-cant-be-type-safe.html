@@ -1,0 +1,176 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Lesson 2 · Why a mutable container can't be type-safe — Effect DI Course</title>
+<link rel="stylesheet" href="../assets/styles.css" />
+</head>
+<body>
+<div class="wrap">
+
+  <div class="nav-top">
+    <span>Effect DI Course</span>
+    <span><a href="../GLOSSARY.md">Glossary</a> · <a href="../RESOURCES.md">Resources</a></span>
+  </div>
+
+  <h1>Why a mutable container can't be type-safe</h1>
+  <p class="lede">Last lesson: the <code>R</code> channel makes unmet dependencies a compile error. This lesson: <em>why</em> a normal DI container can never give you that — and the two properties of Effect's design that fix it.</p>
+
+  <p>Recall the pain. Two independent things go wrong in decorator / mutable-container DI, and neither is visible to <code>tsc</code>.</p>
+
+  <h2>Flaw A — the container is a <code>Map&lt;string, any&gt;</code></h2>
+  <p>Every hand-rolled or framework container boils down to this shape:</p>
+  <pre><code><span class="kw">class</span> Container {
+  <span class="kw">private</span> store = <span class="kw">new</span> Map&lt;string, any&gt;()
+  <br/>
+  set(name: string, instance: <span class="kw">any</span>): <span class="kw">void</span>
+  setProvider(name: string, p: () =&gt; Promise&lt;<span class="kw">any</span>&gt;): <span class="kw">void</span>
+  <br/>
+  get&lt;T&gt;(name: string): T {            <span class="comment">// T is YOU guessing</span>
+    <span class="kw">if</span> (!this.store.has(name)) <span class="kw">throw new</span> Error(`No binding ${name}`)
+    <span class="kw">return</span> this.store.get(name) <span class="kw">as</span> T
+  }
+}
+
+<span class="kw">const</span> c = <span class="kw">new</span> Container()
+c.set(<span class="comment">"userService"</span>, makeUserService())
+<span class="kw">const</span> svc = c.get&lt;UserService&gt;(<span class="comment">"userService"</span>)  <span class="comment">// nothing ties T to set</span>
+svc.findById(<span class="comment">"42"</span>)                         <span class="comment">// 💥 if set was skipped / misnamed</span></code></pre>
+  <p>The value in <code>set</code> is <code>any</code>. The <code>T</code> in <code>get&lt;T&gt;</code> is caller-supplied and unchecked. <strong>TypeScript has no link between the two</strong> — and async <code>setProvider</code> means even the <em>timing</em> of availability is unknown. A skipped or misnamed <code>set</code> compiles fine and throws at runtime (production).</p>
+
+  <h2>Flaw B — decorators are runtime metadata TypeScript can't see</h2>
+  <pre><code>@injectable()              <span class="comment">// ← runtime metadata only; TS is blind to it</span>
+<span class="kw">class</span> UserService { <span class="comment">/* ... */</span> }
+
+<span class="comment">// at bootstrap:</span>
+container.bind(<span class="comment">"userService"</span>, UserService)
+
+<span class="comment">// Forgetting @injectable() (or the bind) COMPILES FINE.</span>
+<span class="comment">// It fails at bootstrap / first resolution — in production.</span></code></pre>
+  <p>A decorator attaches metadata at runtime. TypeScript treats the class <em>identically</em> whether or not the decorator ran. A missing <code>@injectable()</code> or missing <code>bind</code> is invisible to the compiler.</p>
+
+  <div class="callout insight">
+    <p><strong>Two structural failures:</strong> (A) the store types values as <code>any</code> and <code>get</code>'s type is disconnected from <code>set</code>; (B) registration is runtime-only metadata the type checker cannot observe. Both surface only at runtime.</p>
+  </div>
+
+  <h2>How Effect is built different</h2>
+  <p>Effect removes <em>both</em> failure modes by construction. Three properties matter:</p>
+
+  <h3>1. Keys carry their own shape</h3>
+  <p>A <code>Context.Service</code> key's type <em>is</em> its interface. <code>Context.make</code> accepts only a value matching that shape:</p>
+  <pre><code><span class="kw">class</span> UserService <span class="kw">extends</span> Context.Service&lt;
+  UserService, { findById: (id: string) =&gt; Effect.Effect&lt;User&gt; }
+&gt;()(<span class="comment">"UserService"</span>) {}
+
+<span class="kw">const</span> ctx = Context.make(UserService, {
+  findById: (id) =&gt; Effect.succeed({ id, name: <span class="comment">"Ada"</span> }),
+})
+<span class="comment">//      ^? Context&lt;UserService&gt;  ← the type KNOWS it holds UserService</span></code></pre>
+  <p>No <code>any</code>. The value is checked against the key's <code>Shape</code> (<code>Types.NoInfer&lt;S&gt;</code>), so you cannot file the wrong type under the key.</p>
+
+  <h3>2. The context type records what it contains</h3>
+  <p><code>Context&lt;Services&gt;</code> encodes its contents in the type parameter. <code>Context.add</code> returns <code>Context&lt;Services | I&gt;</code> — the new key is added to the tracked set. Contrast a <code>Map&lt;string, any&gt;</code>, which knows nothing about what it holds.</p>
+  <pre><code><span class="kw">class</span> Config <span class="kw">extends</span> Context.Service&lt;Config, {
+  <span class="kw">readonly</span> port: number
+}&gt;()(<span class="comment">"Config"</span>) {}
+
+<span class="kw">class</span> Database <span class="kw">extends</span> Context.Service&lt;Database, {
+  <span class="kw">readonly</span> query: (sql: string) =&gt; Effect.Effect&lt;ReadonlyArray&lt;string&gt;&gt;
+  <span class="kw">readonly</span> execute: (sql: string) =&gt; Effect.Effect&lt;void&gt;
+}&gt;()(<span class="comment">"Database"</span>) {}
+
+<span class="comment">// Start with one service</span>
+<span class="kw">const</span> ctx1 = Context.make(Config, { port: 8080 })
+<span class="comment">//    ^? Context&lt;Config&gt;</span>
+
+<span class="comment">// Add another — the type tracks what's inside</span>
+<span class="kw">const</span> ctx2 = Context.add(ctx1, Database, {
+  query: (sql) =&gt; Effect.succeed([] <span class="kw">as</span> ReadonlyArray&lt;string&gt;),
+  execute: () =&gt; Effect.succeed(<span class="kw">undefined</span>),
+})
+<span class="comment">//    ^? Context&lt;Config | Database&gt;</span>
+
+<span class="comment">// Read it back — only a present key type-checks</span>
+<span class="kw">const</span> cfg = Context.get(ctx2, Config) <span class="comment">// { port: 8080 }</span>
+<span class="comment">// Context.get(ctx1, Database) → compile error: not in ctx1's type</span></code></pre>
+  <p>Two services, one context, and the type records both. <code>Context.get</code> only accepts a key that's actually present — so reading a service you forgot to add is a compile error, not a runtime <code>undefined</code>. In practice you read via <code>Effect.service</code> (next), not <code>Context.get</code> directly — but the same type-safety applies.</p>
+
+  <h3>3. The requirement lives on the effect, checked at the boundary</h3>
+  <p>Using a key in <code>Effect.service</code> <em>declares</em> the requirement (it adds the key to <code>R</code>). Providing is checked against both <code>R</code> and the key's shape. And <code>Effect.runSync</code> demands <code>R</code> be <code>never</code>:</p>
+  <pre><code><span class="kw">const</span> program = Effect.gen(<span class="kw">function</span>* () {
+  <span class="kw">const</span> svc = <span class="kw">yield</span>* Effect.service(UserService)
+  <span class="kw">return yield</span>* svc.findById(<span class="comment">"42"</span>)
+})
+<span class="comment">//    ^? Effect&lt;User, never, UserService&gt;</span>
+
+<span class="comment">// Providing is checked against R AND the key's shape:</span>
+<span class="kw">const</span> runnable = Effect.provideService(program, UserService, {
+  findById: (id) =&gt; Effect.succeed({ id, name: <span class="comment">"Ada"</span> }),
+})
+<span class="comment">//      ^? Effect&lt;User, never, never&gt;   ← R satisfied</span>
+Effect.runSync(runnable)  <span class="comment">// ✅ compiles</span></code></pre>
+
+  <h2>The bug you can't express</h2>
+  <p>The two prod failures from Flaws A and B are <em>structurally impossible</em> in Effect:</p>
+  <pre><code><span class="comment">// ❌ Bug 1 — "forgot to set / register" (Flaw A & B):</span>
+Effect.runSync(program)
+<span class="comment">//      ^^^^ Effect&lt;User, never, UserService&gt; not assignable to …&lt;never&gt;</span>
+
+<span class="comment">// ❌ Bug 2 — "registered the wrong type" (Flaw A's any):</span>
+Effect.provideService(program, UserService, { <span class="comment">/* missing findById */</span> })
+<span class="comment">//                                  ^^^^ shape doesn't match UserService</span></code></pre>
+  <p>Both are compile errors. There is no separate, TS-invisible registration step — the key's use <em>is</em> the declaration, and <code>runSync</code> enforces completeness.</p>
+
+  <div class="note">
+    <strong>On "Effect's context is mutable":</strong> yes, a <code>Context</code> is assembled from parts at runtime — but its type safety does <em>not</em> depend on that assembly being complete. It depends on (1) typed keys with shape-checked values and (2) the <code>R</code> channel enforced at the run boundary. That decoupling is exactly why it's safe where a mutable generic container isn't.
+  </div>
+
+  <h2>Check your understanding</h2>
+  <div class="quiz">
+    <div class="q" data-answer="0">
+      <p class="q-prompt">In a generic mutable container, what connects <code>set(name, x)</code> to <code>get&lt;T&gt;(name)</code>?</p>
+      <ul class="q-opts">
+        <li class="q-opt" data-i="0">Nothing in the types</li>
+        <li class="q-opt" data-i="1">The string name only</li>
+        <li class="q-opt" data-i="2">The TypeScript compiler</li>
+      </ul>
+      <div class="q-feedback">The value in <code>set</code> is <code>any</code> and the <code>T</code> in <code>get&lt;T&gt;</code> is caller-supplied — there is no type-level link between them. The string name is just a runtime key.</div>
+    </div>
+
+    <div class="q" data-answer="1">
+      <p class="q-prompt">A missing <code>@injectable()</code> decorator is caught by TypeScript?</p>
+      <ul class="q-opts">
+        <li class="q-opt" data-i="0">Yes, at compile time</li>
+        <li class="q-opt" data-i="1">No, at runtime only</li>
+        <li class="q-opt" data-i="2">Only when unit tested</li>
+      </ul>
+      <div class="q-feedback">Decorators attach runtime metadata. TypeScript treats the class identically with or without the decorator, so a missing registration compiles and fails at bootstrap — in production.</div>
+    </div>
+
+    <div class="q" data-answer="0">
+      <p class="q-prompt">In Effect, what guarantees a provided value matches the service?</p>
+      <ul class="q-opts">
+        <li class="q-opt" data-i="0">The key's shape type</li>
+        <li class="q-opt" data-i="1">A runtime string check</li>
+        <li class="q-opt" data-i="2">The container's contents</li>
+      </ul>
+      <div class="q-feedback"><code>Context.make</code> / <code>provideService</code> require the value to match the key's <code>Shape</code> (<code>NoInfer&lt;S&gt;</code>). It's a compile-time check on the key's type, not a runtime lookup.</div>
+    </div>
+  </div>
+
+  <h2>Primary source</h2>
+  <p>Confirm the mechanics in the Effect docs: <a href="https://effect.website/docs/requirements-management/services/" target="_blank" rel="noopener">Managing Services</a> (typed keys + <code>provideService</code>) and <a href="https://effect.website/docs/getting-started/the-effect-type/" target="_blank" rel="noopener">The Effect Type</a> (<code>R</code> channel). The <code>Context.make</code>/<code>add</code> signatures in the v4 source back the "the type knows what it holds" claim.</p>
+
+  <h2>Stuck?</h2>
+  <p>This is a conversation, not a handout. <strong>Ask your teacher (this agent)</strong> to re-explain either flaw, extend the container-vs-Context example, or drill the quiz concepts with you.</p>
+
+  <div class="foot">
+    <span>Lesson 2 of N · <a href="0001-the-r-channel-is-your-di-container.html">← Lesson 1</a></span>
+    <span>Next: <em>Wiring the graph with <code>Layer&lt;ROut, E, RIn&gt;</code></em> →</span>
+  </div>
+
+</div>
+<script src="../assets/quiz.js"></script>
+</body>
+</html>

@@ -1,0 +1,151 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Lesson 4 · Why Layer is shaped this way — Effect DI Course</title>
+<link rel="stylesheet" href="../assets/styles.css" />
+</head>
+<body>
+<div class="wrap">
+
+  <div class="nav-top">
+    <span>Effect DI Course</span>
+    <span><a href="../GLOSSARY.md">Glossary</a> · <a href="../RESOURCES.md">Resources</a></span>
+  </div>
+
+  <h1>Why <code>Layer</code> is shaped this way</h1>
+  <p class="lede">Lessons 1–3 gave you the <code>R</code> channel, why containers are unsafe, and <code>Layer</code> as the compile-checked graph. Now step back: <em>why</em> is a <code>Layer</code> a distinct, typed thing at all?</p>
+
+  <p>Short answer: a <code>Layer</code> is a <strong>provider that carries its own dependency contract in its type</strong>. Traditional providers don't — so the graph can never be verified by the compiler. That single fact is why "build each layer, <code>mergeAll</code>, <code>provide</code> at the edge" is sound <em>and</em> checked.</p>
+
+  <h2>The traditional provider: data, not a contract</h2>
+  <p>In LoopBack / Angular a provider is a class. Its deps may appear in the constructor — but the <em>registration</em> is runtime metadata, and there is no value "I provide Y and need X" the compiler can compose:</p>
+  <pre><code>@injectable()
+<span class="kw">class</span> DatabaseProvider {
+  <span class="kw">constructor</span>(@inject(<span class="comment">"config"</span>) <span class="kw">private</span> config: Config) {}
+  query(sql: string) { <span class="comment">/* … */</span> }
+}
+
+<span class="comment">// Registration is an untyped list — the graph has NO type:</span>
+<span class="kw">const</span> providers = [DatabaseProvider, UserServiceProvider, ConfigProvider]
+<span class="comment">//           ^? Provider[]   ← compiler knows nothing about who needs what</span></code></pre>
+  <p>The class lists its deps, but the assembled graph carries <strong>no type</strong>. <code>tsc</code> cannot tell you the graph is complete — that check happens at runtime bootstrap (production). This is Flaw B from Lesson 2, seen from the provider's side.</p>
+
+  <h2>Enter <code>Layer</code>: a provider <em>with</em> a typed contract</h2>
+  <div class="compare">
+    <div class="col loopback">
+      <h3>Traditional provider</h3>
+      <pre><code><span class="kw">class</span> DatabaseProvider {
+  <span class="kw">constructor</span>(@inject(<span class="comment">"config"</span>)
+    cfg: Config) {}
+  <span class="comment">// deps: runtime metadata</span>
+  <span class="comment">// provides: not in the type</span>
+}</code></pre>
+    </div>
+    <div class="col effect">
+      <h3>Effect <code>Layer</code></h3>
+      <pre><code><span class="kw">const</span> DatabaseLayer
+  : Layer&lt;Database, never, Config&gt;
+  = Layer.effect(Database, Effect.gen(<span class="kw">function</span>* () {
+      <span class="kw">const</span> config = <span class="kw">yield</span>* Config
+      <span class="kw">return</span> { query: (sql) =&gt;
+        Effect.succeed([`${config.dbUrl}`]) }
+    }))
+<span class="comment">// provides: Database</span>
+<span class="comment">// needs:    Config  ← in the type</span></code></pre>
+    </div>
+  </div>
+  <p>A <code>Layer&lt;ROut, E, RIn&gt;</code> states what it <strong>provides</strong> (<code>ROut</code>), what it <strong>needs</strong> (<code>RIn</code>), and what can go wrong while building (<code>E</code>). The contract lives in the type, so it is composable and checkable.</p>
+
+  <h2>Why this shape: a <code>Layer</code> is a typed function</h2>
+  <p>Read the type as a function from requirements to services — one that may fail:</p>
+  <pre><code><span class="comment">//   Layer&lt;ROut, E, RIn&gt;   ≈   (RIn) =&gt; ROut   (may fail with E)</span>
+
+<span class="comment">// DatabaseLayer:       Config  =&gt; Database</span>
+<span class="comment">// ConfigLayer:         never   =&gt; Config</span>
+<span class="kw">const</span> DatabaseLayerNoDeps = Layer.provide(DatabaseLayer, ConfigLayer)
+<span class="comment">//    ^? Layer&lt;Database, never, never&gt;</span>
+<span class="comment">// Config is fed in and satisfied — the compiler checked it.</span></code></pre>
+  <p><code>Layer.provide(self, that)</code> feeds <code>that</code>'s <code>ROut</code> into <code>self</code>'s <code>RIn</code> — it is <strong>verified composition</strong>. That is the whole reason the API is shaped this way, and why gluing layers together "just works" and is type-checked.</p>
+
+  <h2>The pattern, through the "why" lens</h2>
+  <p>Each layer declares its own <code>RIn</code> independently. You assemble once, at the edge — and the type of <code>AppLayer</code> proves the graph is closed:</p>
+  <pre><code><span class="kw">const</span> ConfigLayer       = Layer.succeed(Config, { port: 8080, dbUrl: <span class="comment">"postgres://localhost"</span> })
+<span class="kw">const</span> DatabaseLayer     = Layer.effect(Database, Effect.gen(<span class="kw">function</span>* () {
+  <span class="kw">const</span> config = <span class="kw">yield</span>* Config
+  <span class="kw">return</span> { query: (sql) =&gt; Effect.succeed([`${config.dbUrl} :: ${sql}`]) }
+}))
+<span class="kw">const</span> UserServiceLayer  = Layer.effect(UserService, Effect.gen(<span class="kw">function</span>* () {
+  <span class="kw">const</span> db = <span class="kw">yield</span>* Database
+  <span class="kw">return</span> { findById: (id) =&gt; Effect.gen(<span class="kw">function</span>* () {
+    <span class="kw">const</span> rows = <span class="kw">yield</span>* db.query(<span class="comment">`SELECT * FROM users WHERE id = ${id}`</span>)
+    <span class="kw">return</span> { id, name: rows[0] ?? <span class="comment">"unknown"</span> }
+  }) }
+}))
+
+<span class="comment">// Close each layer (data-first), then mergeAll:</span>
+<span class="kw">const</span> DatabaseLayerNoDeps    = Layer.provide(DatabaseLayer, ConfigLayer)
+<span class="kw">const</span> UserServiceLayerNoDeps = Layer.provideMerge(UserServiceLayer, DatabaseLayerNoDeps)
+
+<span class="kw">const</span> AppLayer = Layer.mergeAll(ConfigLayer, DatabaseLayerNoDeps, UserServiceLayerNoDeps)
+<span class="comment">//    ^? Layer&lt;Config | Database | UserService, never, never&gt;</span>
+
+<span class="kw">const</span> program = Effect.gen(<span class="kw">function</span>* () {
+  <span class="kw">const</span> users = <span class="kw">yield</span>* UserService
+  <span class="kw">return yield</span>* users.findById(<span class="comment">"42"</span>)
+})
+Effect.runSync(Effect.provide(program, AppLayer)) <span class="comment">// ✅ R is never → graph is closed</span></code></pre>
+
+  <div class="callout insight">
+    <p><strong>A <code>Layer</code> is the compile-time analogue of the DI container.</strong> A generic container is a <code>Map&lt;string, any&gt;</code>; a <code>Layer</code> is the typed version where both "what I provide" (<code>ROut</code>) and "what I need" (<code>RIn</code>) are in the type. Because the contract is in the type, <code>mergeAll</code> + <code>provide</code> are verified — which is exactly why the prod-bug class from LoopBack cannot be expressed in a runnable Effect.</p>
+  </div>
+
+  <h2>Check your understanding</h2>
+  <div class="quiz">
+    <div class="q" data-answer="0">
+      <p class="q-prompt">What does a traditional <code>@Injectable</code> provider's registration contribute to <code>tsc</code>?</p>
+      <ul class="q-opts">
+        <li class="q-opt" data-i="0">Nothing, it is runtime metadata</li>
+        <li class="q-opt" data-i="1">Its full dependency graph type</li>
+        <li class="q-opt" data-i="2">Only its provided service type</li>
+      </ul>
+      <div class="q-feedback">The registration (<code>@Injectable</code>, <code>providers: [...]</code>) is runtime metadata — invisible to the type checker. So <code>tsc</code> can't see (or verify) the provider's requirements. That is Flaw B from Lesson 2.</div>
+    </div>
+
+    <div class="q" data-answer="0">
+      <p class="q-prompt"><code>Layer&lt;ROut, E, RIn&gt;</code> is best read as…</p>
+      <ul class="q-opts">
+        <li class="q-opt" data-i="0">a function from RIn to ROut</li>
+        <li class="q-opt" data-i="1">a plain class with injected fields</li>
+        <li class="q-opt" data-i="2">a runtime service lookup table</li>
+      </ul>
+      <div class="q-feedback">A <code>Layer</code> is a typed function <code>RIn =&gt; ROut</code> that may fail with <code>E</code>. That is why <code>Layer.provide</code> is verified composition and the API is shaped this way.</div>
+    </div>
+
+    <div class="q" data-answer="0">
+      <p class="q-prompt">After <code>Layer.mergeAll(a, b, c)</code>, what does the compiler know about the graph?</p>
+      <ul class="q-opts">
+        <li class="q-opt" data-i="0">Whether it is fully closed</li>
+        <li class="q-opt" data-i="1">Only what layer a provides</li>
+        <li class="q-opt" data-i="2">Nothing, it runs much later</li>
+      </ul>
+      <div class="q-feedback"><code>mergeAll</code> unions every layer's <code>ROut</code> and <code>RIn</code> into the result's type. If the result's <code>RIn</code> is <code>never</code>, the compiler has proven the graph is closed — no runtime bootstrap check needed.</div>
+    </div>
+  </div>
+
+  <h2>Primary source</h2>
+  <p>Confirm the design in the Effect docs: <a href="https://effect.website/docs/requirements-management/layers/" target="_blank" rel="noopener">Managing Layers</a>. For the authoritative type, read <code>Layer&lt;ROut, E, RIn&gt;</code> in the v4 source (<code>Layer.ts</code>) — the three parameters <em>are</em> the provider contract.</p>
+
+  <h2>Stuck?</h2>
+  <p>This is a conversation, not a handout. <strong>Ask your teacher (this agent)</strong> to re-explain the function analogy, extend the provider comparison, or drill the quiz with you.</p>
+
+  <div class="foot">
+    <span>Lesson 4 of N · <a href="0003-the-compile-checked-dependency-graph.html">← Lesson 3</a> · <a href="0002-why-a-mutable-container-cant-be-type-safe.html">Lesson 2</a> · <a href="0001-the-r-channel-is-your-di-container.html">Lesson 1</a></span>
+    <span>Next: <em>Swapping implementations in tests with layers</em> →</span>
+  </div>
+
+</div>
+<script src="../assets/quiz.js"></script>
+</body>
+</html>
