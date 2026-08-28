@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Lesson 5 · Swapping implementations in tests with layers — Effect DI Course</title>
+<link rel="stylesheet" href="../assets/styles.css" />
+</head>
+<body>
+<div class="wrap">
+
+  <div class="nav-top">
+    <span>Effect DI Course</span>
+    <span><a href="../GLOSSARY.md">Glossary</a> · <a href="../RESOURCES.md">Resources</a></span>
+  </div>
+
+  <h1>Swapping implementations in tests with layers</h1>
+  <p class="lede">Lesson 4: a <code>Layer</code> is a swappable typed provider. So testing is just — provide a <em>different</em> layer. No whole-graph bootstrap, no brittle testbed.</p>
+
+  <h2>The LoopBack pain: a unit test needs the whole container</h2>
+  <p>To unit-test <code>UserService</code>, you usually had to bootstrap the DI container, because <code>@inject</code> resolves deps at runtime and you couldn't substitute just one:</p>
+  <pre><code><span class="kw">const</span> app = <span class="kw">new</span> Application()
+app.bind(<span class="comment">"services.UserService"</span>, UserService)        <span class="comment">// real impl</span>
+app.bind(<span class="comment">"repositories.UserRepository"</span>, UserRepository)
+app.bind(<span class="comment">"datasources.db"</span>, db)                   <span class="comment">// need the whole chain!</span>
+<span class="comment">// → slow, brittle tests; one missing binding breaks everything.</span></code></pre>
+  <p>The dependency was resolved at runtime, so isolating one service meant standing up everything beneath it.</p>
+
+  <h2>The Effect way: provide a mock <code>Layer</code></h2>
+  <p>The program declares what it needs in <code>R</code>. You satisfy that one requirement with a mock — a different <code>Layer</code> for the <em>same</em> <code>Context.Key</code>:</p>
+  <pre><code><span class="kw">class</span> UserService <span class="kw">extends</span> Context.Service&lt;UserService, {
+  <span class="kw">readonly</span> findById: (id: string) =&gt; Effect.Effect&lt;{ id: string; name: string }&gt;
+}&gt;()(<span class="comment">"UserService"</span>) {}
+
+<span class="kw">const</span> program = Effect.gen(<span class="kw">function</span>* () {
+  <span class="kw">const</span> users = <span class="kw">yield</span>* UserService
+  <span class="kw">return yield</span>* users.findById(<span class="comment">"42"</span>)
+})
+<span class="comment">//    ^? Effect&lt;{ id: string; name: string }, never, UserService&gt;</span>
+
+<span class="comment">// A mock that needs NOTHING — swap it in for the real layer:</span>
+<span class="kw">const</span> MockUserService = Layer.succeed(UserService, {
+  findById: (id) =&gt; Effect.succeed({ id, name: <span class="comment">"mocked"</span> }),
+})
+<span class="comment">//    ^? Layer&lt;UserService, never, never&gt;</span>
+
+<span class="comment">// Run the SAME program with the mock — no Database, no Config:</span>
+<span class="kw">const</span> result = Effect.runSync(Effect.provide(program, MockUserService))
+<span class="comment">//    ^? Effect&lt;{ id: string; name: string }, never, never&gt;  ← R is never with just the mock</span>
+<span class="comment">// result === { id: "42", name: "mocked" }</span></code></pre>
+  <p>That's it. The real <code>UserServiceLayer</code> (which needs <code>Database</code>) is never constructed. The program is tested in isolation.</p>
+
+  <h2>You can swap in a failing mock too</h2>
+  <p>Because the swap is just a different <code>Layer</code>, you test the error path without a real DB:</p>
+  <pre><code><span class="kw">const</span> FailingUserService = Layer.succeed(UserService, {
+  findById: (id) =&gt; Effect.fail(<span class="kw">new</span> Error(`no user ${id}`)),
+})
+
+<span class="kw">const</span> outcome = Effect.runSync(
+  Effect.either(Effect.provide(program, FailingUserService))
+)
+<span class="comment">// outcome is Either&lt;Error, User&gt; — assert it is a Left,</span>
+<span class="comment">// all without touching a database.</span></code></pre>
+
+  <div class="callout insight">
+    <p><strong>The mock is compile-checked.</strong> <code>Layer.succeed(UserService, mock)</code> requires <code>mock</code> to match <code>UserService</code>'s <code>Shape</code> (the same <code>NoInfer&lt;S&gt;</code> check from Lesson 2). So you literally <em>cannot</em> provide a mock missing <code>findById</code> or with the wrong signature — it's a compile error, not a silently-broken test. That is the type-safety win applied to testing.</p>
+  </div>
+
+  <h2>Check your understanding</h2>
+  <div class="quiz">
+    <div class="q" data-answer="0">
+      <p class="q-prompt">In LoopBack, unit-testing <code>UserService</code> usually requires…</p>
+      <ul class="q-opts">
+        <li class="q-opt" data-i="0">bootstrapping the whole DI container</li>
+        <li class="q-opt" data-i="1">just the UserService module alone</li>
+        <li class="q-opt" data-i="2">absolutely no test setup at all</li>
+      </ul>
+      <div class="q-feedback">Because <code>@inject</code> resolves deps at runtime and you can't substitute one service, you typically stand up the whole container (Config → Database → UserService) just to test the top service. Slow and brittle.</div>
+    </div>
+
+    <div class="q" data-answer="0">
+      <p class="q-prompt">To test <code>program</code> (which needs <code>UserService</code>) in isolation, you provide…</p>
+      <ul class="q-opts">
+        <li class="q-opt" data-i="0">a mock Layer for UserService</li>
+        <li class="q-opt" data-i="1">the full real Database layer</li>
+        <li class="q-opt" data-i="2">a runtime string key only</li>
+      </ul>
+      <div class="q-feedback">The program's <code>R</code> is <code>UserService</code>, so you provide any <code>Layer</code> for that key — here a mock with no dependencies. The rest of the graph is irrelevant to this test.</div>
+    </div>
+
+    <div class="q" data-answer="0">
+      <p class="q-prompt">A mock passed to <code>Layer.succeed(UserService, mock)</code> must…</p>
+      <ul class="q-opts">
+        <li class="q-opt" data-i="0">match UserService's Shape type</li>
+        <li class="q-opt" data-i="1">share the same class name only</li>
+        <li class="q-opt" data-i="2">be registered with a decorator</li>
+      </ul>
+      <div class="q-feedback">The mock must satisfy the key's <code>Shape</code> (<code>NoInfer&lt;S&gt;</code>), so a mock with the wrong or missing methods is a compile error — your tests can't silently drift from the real interface.</div>
+    </div>
+  </div>
+
+  <h2>Primary source</h2>
+  <p>The mechanism is just <code>Effect.provide</code> with a different <code>Layer</code> — confirmed in <a href="https://effect.website/docs/requirements-management/layers/" target="_blank" rel="noopener">Managing Layers</a>. The mock-vs-real swap works because a <code>Layer</code> is a swappable typed provider (Lesson 4): same <code>Context.Key</code>, different implementation, compiler-checked.</p>
+
+  <h2>Stuck?</h2>
+  <p>This is a conversation, not a handout. <strong>Ask your teacher (this agent)</strong> to extend the mock example, show a vitest/jest wrapper, or drill the quiz with you.</p>
+
+  <div class="foot">
+    <span>Lesson 5 of N · <a href="0004-why-layer-is-shaped-this-way.html">← Lesson 4</a> · <a href="0003-the-compile-checked-dependency-graph.html">Lesson 3</a> · <a href="0001-the-r-channel-is-your-di-container.html">Lesson 1</a></span>
+    <span>Next: <em>Testing a layer's own construction &amp; memoization</em> →</span>
+  </div>
+
+</div>
+<script src="../assets/quiz.js"></script>
+</body>
+</html>

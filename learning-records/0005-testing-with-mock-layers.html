@@ -1,0 +1,15 @@
+# Lesson 5 built: swapping implementations in tests with layers
+
+Lesson 5 is the practical payoff of Lesson 4's "Layer is a swappable typed
+provider." Core: a program declares its needs in `R`; to unit-test it you provide
+a *mock* `Layer` for that same `Context.Key` (`Layer.succeed(UserService, mock)`)
+and run — no whole graph, no LoopBack-style container bootstrap. The mock is
+compile-checked against the key's `Shape` (`NoInfer<S>`), so a mock with the wrong
+or missing methods is a compile error, not a silently-broken test. This directly
+answers the team's LoopBack pain: decorator DI forced unit tests to pull the whole
+graph (Config → Database → UserService), making tests slow and brittle.
+
+**Implication**: this is a natural place to let the team port one real LoopBack
+service to Effect end-to-end (define key → real layer → mock layer → test), since
+the testing story is now concrete. Candidate Lesson 6: testing a layer's own
+construction / memoization, or a real migration walkthrough.
